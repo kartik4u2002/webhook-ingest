@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/convin/webhook-ingest/internal/testutil"
@@ -80,5 +81,73 @@ func TestDuplicateDeliveryIsIgnored(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("stored %d copies of %s, want 1", n, eventID)
+	}
+
+	stats, err := st.AccountStats(ctx, accountID)
+	if err != nil {
+		t.Fatalf("AccountStats: %v", err)
+	}
+	if stats.CallCount != 1 {
+		t.Fatalf("got call_count=%d, want 1", stats.CallCount)
+	}
+	if stats.TotalDurationSec != 143 {
+		t.Fatalf("got total_duration_sec=%d, want 143", stats.TotalDurationSec)
+	}
+}
+
+func TestConcurrentDuplicateDeliveryIsIdempotent(t *testing.T) {
+	srv, st := testutil.NewServer(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+	ctx := context.Background()
+
+	body := eventJSON(eventID, callID, accountID)
+
+	const concurrency = 10
+	var wg sync.WaitGroup
+	startSignal := make(chan struct{})
+	statusCodes := make([]int, concurrency)
+
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startSignal
+			resp, err := http.Post(srv.URL+"/webhooks/calls", "application/json", strings.NewReader(body))
+			if err != nil {
+				t.Errorf("request %d failed: %v", idx, err)
+				return
+			}
+			statusCodes[idx] = resp.StatusCode
+			_ = resp.Body.Close()
+		}(i)
+	}
+
+	close(startSignal)
+	wg.Wait()
+
+	for i, code := range statusCodes {
+		if code != http.StatusOK {
+			t.Fatalf("request %d: got status %d, want 200", i, code)
+		}
+	}
+
+	var count int
+	err := st.Pool().QueryRow(ctx, `SELECT count(*) FROM events WHERE event_id = $1`, eventID).Scan(&count)
+	if err != nil {
+		t.Fatalf("query events count: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("stored %d event rows, want 1", count)
+	}
+
+	stats, err := st.AccountStats(ctx, accountID)
+	if err != nil {
+		t.Fatalf("AccountStats: %v", err)
+	}
+	if stats.CallCount != 1 {
+		t.Fatalf("got call_count=%d, want 1", stats.CallCount)
+	}
+	if stats.TotalDurationSec != 143 {
+		t.Fatalf("got total_duration_sec=%d, want 143", stats.TotalDurationSec)
 	}
 }

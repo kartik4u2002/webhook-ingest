@@ -34,6 +34,7 @@ func (s *Service) Stats(accountID string) stats.AccountStats {
 	return s.cache.Get(accountID)
 }
 
+/*
 // Ingest stores a delivery and kicks off processing. Processing runs
 // asynchronously so the provider gets a fast acknowledgement.
 func (s *Service) Ingest(ctx context.Context, evt Event) error {
@@ -64,6 +65,56 @@ func (s *Service) Ingest(ctx context.Context, evt Event) error {
 	if err := s.store.InsertEvent(ctx, rec); err != nil {
 		return err
 	}
+	if err := s.store.UpsertCall(ctx, rec); err != nil {
+		return err
+	}
+	if err := s.store.IncrementAccountStats(ctx, rec.AccountID, rec.DurationSec); err != nil {
+		return err
+	}
+	s.cache.Record(rec.AccountID, rec.DurationSec)
+
+	// Recordings are slow to fetch, so that part does not block the provider.
+	if rec.RecordingURL != "" {
+		go func() {
+			if err := s.processRecording(ctx, rec); err != nil {
+				// TODO: handle
+			}
+		}()
+	}
+
+	return nil
+}
+*/
+
+// Updated implementation for Bug 1
+// Ingest stores a delivery idempotently and kicks off processing.
+// Processing runs asynchronously so the provider gets a fast acknowledgement.
+func (s *Service) Ingest(ctx context.Context, evt Event) error {
+	payload, err := json.Marshal(evt)
+	if err != nil {
+		return err
+	}
+
+	rec := store.Event{
+		EventID:      evt.EventID,
+		CallID:       evt.CallID,
+		AccountID:    evt.AccountID,
+		Status:       evt.Status,
+		DurationSec:  evt.DurationSec,
+		RecordingURL: evt.RecordingURL,
+		OccurredAt:   evt.OccurredAt,
+		Payload:      payload,
+	}
+
+	inserted, err := s.store.InsertEvent(ctx, rec)
+	if err != nil {
+		return err
+	}
+	if !inserted {
+		s.log.Info("duplicate delivery ignored", "event_id", evt.EventID)
+		return nil
+	}
+
 	if err := s.store.UpsertCall(ctx, rec); err != nil {
 		return err
 	}

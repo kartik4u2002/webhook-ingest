@@ -26,8 +26,18 @@ func TestInsertEventThenExists(t *testing.T) {
 		t.Fatal("expected event to be absent before insert")
 	}
 
-	if err := s.InsertEvent(ctx, evt); err != nil {
+	/*
+		if err := s.InsertEvent(ctx, evt); err != nil {
+			t.Fatalf("InsertEvent: %v", err)
+		}
+	*/
+	// Updated implementation for Bug 1
+	inserted, err := s.InsertEvent(ctx, evt)
+	if err != nil {
 		t.Fatalf("InsertEvent: %v", err)
+	}
+	if !inserted {
+		t.Fatal("expected event to be inserted")
 	}
 
 	exists, err = s.EventExists(ctx, eventID)

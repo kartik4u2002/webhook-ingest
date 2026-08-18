@@ -72,6 +72,7 @@ func (s *Store) EventExists(ctx context.Context, eventID string) (bool, error) {
 	return true, nil
 }
 
+/*
 // InsertEvent stores the raw delivery.
 func (s *Store) InsertEvent(ctx context.Context, e Event) error {
 	_, err := s.pool.Exec(ctx,
@@ -79,6 +80,23 @@ func (s *Store) InsertEvent(ctx context.Context, e Event) error {
 		 VALUES ($1, $2, $3, $4)`,
 		e.EventID, e.CallID, e.AccountID, e.Payload)
 	return err
+}
+*/
+
+// Updated implementation for Bug 1
+// InsertEvent stores the raw delivery idempotently.
+// It returns (inserted bool, err error), where inserted is true if a new row was inserted,
+// or false if the event already existed (conflict on event_id).
+func (s *Store) InsertEvent(ctx context.Context, e Event) (bool, error) {
+	tag, err := s.pool.Exec(ctx,
+		`INSERT INTO events (event_id, call_id, account_id, payload)
+		 VALUES ($1, $2, $3, $4)
+		 ON CONFLICT (event_id) DO NOTHING`,
+		e.EventID, e.CallID, e.AccountID, e.Payload)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 // UpsertCall creates or refreshes the call record for this event.
