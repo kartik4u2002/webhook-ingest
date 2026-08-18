@@ -123,11 +123,26 @@ func (s *Service) Ingest(ctx context.Context, evt Event) error {
 	}
 	s.cache.Record(rec.AccountID, rec.DurationSec)
 
+	/*
+		// Recordings are slow to fetch, so that part does not block the provider.
+		if rec.RecordingURL != "" {
+			go func() {
+				if err := s.processRecording(ctx, rec); err != nil {
+					// TODO: handle
+				}
+			}()
+		}
+	*/
+
+	// Updated implementation for Bug 2
 	// Recordings are slow to fetch, so that part does not block the provider.
+	// We detach the background context from the HTTP request context so cancellation/timeout
+	// of the HTTP request does not interrupt background recording processing.
 	if rec.RecordingURL != "" {
+		bgCtx := context.WithoutCancel(ctx)
 		go func() {
-			if err := s.processRecording(ctx, rec); err != nil {
-				// TODO: handle
+			if err := s.processRecording(bgCtx, rec); err != nil {
+				s.log.Error("process recording failed", "event_id", rec.EventID, "call_id", rec.CallID, "err", err)
 			}
 		}()
 	}

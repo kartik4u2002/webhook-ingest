@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/convin/webhook-ingest/internal/testutil"
 )
@@ -149,5 +150,40 @@ func TestConcurrentDuplicateDeliveryIsIdempotent(t *testing.T) {
 	}
 	if stats.TotalDurationSec != 143 {
 		t.Fatalf("got total_duration_sec=%d, want 143", stats.TotalDurationSec)
+	}
+}
+
+func TestRecordingIsMarkedProcessed(t *testing.T) {
+	srv, st := testutil.NewServer(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+	ctx := context.Background()
+
+	body := eventJSON(eventID, callID, accountID)
+
+	// Send webhook containing a recording URL.
+	resp, err := http.Post(srv.URL+"/webhooks/calls", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("got status %d, want 200", resp.StatusCode)
+	}
+
+	// Poll PostgreSQL until calls.recording_processed becomes true (bounded timeout 2s).
+	// The HTTP request has returned and its context ended, but processRecording must finish.
+	deadline := time.Now().Add(2 * time.Second)
+	var processed bool
+	for time.Now().Before(deadline) {
+		row := st.Pool().QueryRow(ctx, `SELECT recording_processed FROM calls WHERE call_id = $1`, callID)
+		if err := row.Scan(&processed); err == nil && processed {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if !processed {
+		t.Fatalf("expected recording_processed to become true for call %s", callID)
 	}
 }
