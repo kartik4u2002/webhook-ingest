@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -18,15 +19,22 @@ const recordingWork = 50 * time.Millisecond
 
 // Service ingests webhook deliveries.
 type Service struct {
-	store *store.Store
-	cache *stats.Cache
-	rdb   *redis.Client
-	log   *slog.Logger
+	store                  *store.Store
+	cache                  *stats.Cache
+	rdb                    *redis.Client
+	log                    *slog.Logger
+	wg                     sync.WaitGroup
+	testHookRecordingStart func()
 }
 
 // New builds a Service.
 func New(s *store.Store, c *stats.Cache, rdb *redis.Client, log *slog.Logger) *Service {
 	return &Service{store: s, cache: c, rdb: rdb, log: log}
+}
+
+// SetTestHookRecordingStart registers an optional callback invoked when processRecording begins.
+func (s *Service) SetTestHookRecordingStart(fn func()) {
+	s.testHookRecordingStart = fn
 }
 
 // Stats returns the cached totals for an account.
@@ -134,13 +142,28 @@ func (s *Service) Ingest(ctx context.Context, evt Event) error {
 		}
 	*/
 
-	// Updated implementation for Bug 2
-	// Recordings are slow to fetch, so that part does not block the provider.
-	// We detach the background context from the HTTP request context so cancellation/timeout
-	// of the HTTP request does not interrupt background recording processing.
+	/*
+		// Updated implementation for Bug 2
+		// Recordings are slow to fetch, so that part does not block the provider.
+		// We detach the background context from the HTTP request context so cancellation/timeout
+		// of the HTTP request does not interrupt background recording processing.
+		if rec.RecordingURL != "" {
+			bgCtx := context.WithoutCancel(ctx)
+			go func() {
+				if err := s.processRecording(bgCtx, rec); err != nil {
+					s.log.Error("process recording failed", "event_id", rec.EventID, "call_id", rec.CallID, "err", err)
+				}
+			}()
+		}
+	*/
+
+	// Updated implementation for Bug 3
+	// Track in-flight recording work with WaitGroup so Shutdown can wait gracefully.
 	if rec.RecordingURL != "" {
 		bgCtx := context.WithoutCancel(ctx)
+		s.wg.Add(1)
 		go func() {
+			defer s.wg.Done()
 			if err := s.processRecording(bgCtx, rec); err != nil {
 				s.log.Error("process recording failed", "event_id", rec.EventID, "call_id", rec.CallID, "err", err)
 			}
@@ -150,9 +173,29 @@ func (s *Service) Ingest(ctx context.Context, evt Event) error {
 	return nil
 }
 
+// Shutdown waits for all active in-flight recording jobs to complete,
+// or until the provided context is cancelled/timed out.
+func (s *Service) Shutdown(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // processRecording downloads and transcodes the call recording, then marks
 // the call as done.
 func (s *Service) processRecording(ctx context.Context, rec store.Event) error {
+	if s.testHookRecordingStart != nil {
+		s.testHookRecordingStart()
+	}
 	time.Sleep(recordingWork)
 	return s.store.MarkRecordingProcessed(ctx, rec.CallID)
 }
